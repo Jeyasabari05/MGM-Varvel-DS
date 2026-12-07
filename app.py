@@ -7,6 +7,7 @@ import mimetypes
 import re
 import sys
 import threading
+import webbrowser
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,6 +23,9 @@ ROOT = Path(__file__).resolve().parent
 SOURCES = ROOT / "data" / "source_files"
 PDF = ROOT / "templates" / "DS-025-2028.pdf"
 STATIC = ROOT / "static"
+RH_GEARBOX_SOURCE = ROOT / "data" / "Gearbox" / "RH_Series.xlsx"
+RH_PDF = ROOT / "data" / "Gearbox" / "RH_OP.pdf"
+RH_IMAGE = ROOT / "data" / "Gearbox" / "RH_Image_fitted.png"
 SOURCE_CLASS = {
     "1. BA - IE3 - AC.xlsx": (("BAX", "BAHX"), "IE3", "AC"),
     "2. BA - IE3 - DC.xlsx": ("BAX", "IE3", "DC"),
@@ -138,6 +142,76 @@ def refresh_sources_if_changed():
         records, errors = read_sources()
         RECORDS, SOURCE_ERRORS = records, errors
         SOURCE_SIGNATURE = source_signature()
+
+RH_GEARBOX_SIGNATURE = None
+RH_GEARBOX_CACHE = None
+RH_GEARBOX_LOCK = threading.Lock()
+
+def rh_gearbox_signature():
+    try:
+        return hashlib.sha256(RH_GEARBOX_SOURCE.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+def read_rh_gearbox_catalog():
+    if not RH_GEARBOX_SOURCE.is_file():
+        raise FileNotFoundError("The RH gearbox source workbook is missing.")
+    wb = load_workbook(RH_GEARBOX_SOURCE, data_only=True, read_only=True)
+    try:
+        torque_ws = wb["Input Torque"]
+        ratio_ws = wb["Ratio Table"]
+        speed_columns = {}
+        for col in range(2, torque_ws.max_column + 1):
+            header = clean(torque_ws.cell(1, col).value)
+            match = re.search(r"@\s*([\d.]+)\s*rpm", header or "", re.I)
+            if match:
+                speed_columns[match.group(1)] = col
+        torques = {}
+        powers = set()
+        for row in range(2, torque_ws.max_row + 1):
+            raw_power = torque_ws.cell(row, 1).value
+            if not isinstance(raw_power, (int, float)):
+                continue
+            power = clean(raw_power)
+            powers.add(power)
+            torques[power] = {}
+            for speed, col in speed_columns.items():
+                value = torque_ws.cell(row, col).value
+                if isinstance(value, (int, float)):
+                    torques[power][speed] = value
+        ratios_by_size = {}
+        for row in range(2, ratio_ws.max_row + 1):
+            size = clean(ratio_ws.cell(row, 1).value)
+            ratio = ratio_ws.cell(row, 2).value
+            rated_torque = ratio_ws.cell(row, 3).value
+            if not size or not isinstance(ratio, (int, float)) or not isinstance(rated_torque, (int, float)):
+                continue
+            ratios_by_size.setdefault(size, []).append({"ratio": ratio, "ratedOutputTorque": rated_torque})
+        for entries in ratios_by_size.values():
+            entries.sort(key=lambda item: item["ratio"])
+        return {
+            "powers": sorted(powers, key=float),
+            "speeds": list(speed_columns),
+            "sizes": list(ratios_by_size),
+            "inputTorques": torques,
+            "ratiosBySize": ratios_by_size,
+        }
+    finally:
+        wb.close()
+
+def rh_gearbox_catalog():
+    global RH_GEARBOX_SIGNATURE, RH_GEARBOX_CACHE
+    signature = rh_gearbox_signature()
+    if signature is None:
+        raise FileNotFoundError("The RH gearbox source workbook is missing.")
+    if signature == RH_GEARBOX_SIGNATURE and RH_GEARBOX_CACHE is not None:
+        return RH_GEARBOX_CACHE
+    with RH_GEARBOX_LOCK:
+        signature = rh_gearbox_signature()
+        if signature != RH_GEARBOX_SIGNATURE or RH_GEARBOX_CACHE is None:
+            RH_GEARBOX_CACHE = read_rh_gearbox_catalog()
+            RH_GEARBOX_SIGNATURE = signature
+    return RH_GEARBOX_CACHE
 
 def available():
     family_order = ("BAX", "BMX", "SMX", "BAHX")
@@ -419,6 +493,174 @@ def generate_pdf(rec):
         page.insert_text((280.7,578.7),"(DC)   V",fontname="helv",fontsize=8.4,color=(0,0,0),overlay=True)
     return doc.tobytes(garbage=4,deflate=True)
 
+def rh_source_text(rec, key):
+    value = (rec.get("values") or {}).get(key)
+    if value is None:
+        return None
+    value = str(value).strip()
+    return None if value.lower() in {"", "italy", "n/a", "-", "none"} else value
+
+def rh_number(value, places=2):
+    if value is None:
+        return None
+    number = float(value)
+    return f"{number:.{places}f}".rstrip("0").rstrip(".")
+
+def rh_template_values(rec, selection):
+    catalog = rh_gearbox_catalog()
+    power = str(selection.get("gearboxPower", ""))
+    speed = str(selection.get("gearboxSpeed", ""))
+    size = str(selection.get("gearboxSize", ""))
+    try:
+        ratio = float(selection.get("gearboxRatio"))
+    except (TypeError, ValueError):
+        raise ValueError("Select an RH gearbox ratio before downloading the datasheet.")
+    ratio_entry = next((entry for entry in catalog["ratiosBySize"].get(size, [])
+                        if float(entry["ratio"]) == ratio), None)
+    input_torque = catalog["inputTorques"].get(power, {}).get(speed)
+    if power not in catalog["powers"] or speed not in catalog["speeds"] or not ratio_entry or input_torque is None:
+        raise ValueError("The selected RH power, speed, size, and ratio do not match the RH source workbook.")
+    if abs(float(rec.get("power", -1)) - float(power)) > 1e-9:
+        raise ValueError("Motor rated power must match the selected RH gearbox power.")
+
+    output_torque = input_torque * ratio
+    output_speed = float(speed) / ratio
+    service_factor = float(ratio_entry["ratedOutputTorque"]) / output_torque if output_torque else None
+    get = lambda key: rh_source_text(rec, key)
+    # The RH gearbox sheet's shaft-dimension field is not defined by motor
+    # frame or mounting, so keep it blank unless the gearbox source supplies it.
+    input_shaft = None
+
+    voltage = get("Rated Voltage")
+    if voltage:
+        voltage_parts = re.split(r"\s*/\s*", voltage)
+        if len(voltage_parts) == 2:
+            low = re.sub(r"\s*(?:\u0394)?\s*$", "", voltage_parts[0], flags=re.I).strip()
+            high = re.sub(r"\s*Y\s*$", "", voltage_parts[1], flags=re.I).strip()
+            voltage = f"{low}\u0394 / {high}Y"
+    insulation = get("Insulation Class")
+    if insulation:
+        match = re.search(r"\(([A-Z])\)", insulation)
+        if match:
+            insulation = match.group(1)
+    protection = get("Degree of protection")
+    cooling = get("Method of cooling")
+    duty = get("Duty Type")
+    brake = rec.get("brakeType") or get("Brake type")
+    catalog_line = f"{size} | P1 {power} kW | n1 {speed} rpm | i={rh_number(ratio)}"
+
+    return {
+        "catalog_designation": catalog_line,
+        "product_description": "Parallel Helical Hoist Gearbox (RH series)",
+        "rated_motor_power": power,
+        "rated_motor_speed": get("Rated Speed"),
+        "overall_gear_ratio": rh_number(ratio),
+        "output_speed": rh_number(output_speed),
+        "output_torque": rh_number(output_torque),
+        "service_factor": rh_number(service_factor),
+        "input_shaft_dimensions": input_shaft,
+        "motor_type": rec.get("family"),
+        "number_of_poles": get("No. of Poles"),
+        "motor_voltage": voltage,
+        "frequency": get("Rated Frequency"),
+        "rated_current": get("Rated Current"),
+        "duration_factor": duty,
+        "efficiency_class": rec.get("efficiency") or get("Efficiency Class"),
+        "efficiency": get("Efficiency 1"),
+        "power_factor": get("Power Factor 1"),
+        "insulation_class": insulation,
+        "protection_class": protection,
+        "cooling_class": cooling,
+        "direction_of_rotation": get("Direction of rotation"),
+        "brake_type": brake,
+        "brake_rectifier_input_supply": get("Input supply voltage"),
+        "brake_coil_voltage": get("Brake coil voltage"),
+        "brake_torque": get("Brake torque"),
+        "finished_paint_colour": get("Color / Paint Shade"),
+    }
+
+def generate_rh_pdf(rec, selection):
+    if not RH_PDF.is_file():
+        raise ValueError("The RH output PDF template is missing.")
+    if not rec:
+        raise ValueError("The selected motor combination is not available in the supplied workbooks.")
+    values = rh_template_values(rec, selection)
+    doc = fitz.open(RH_PDF)
+    page = doc[0]
+    spans = [span for block in page.get_text("dict")["blocks"]
+             for line in block.get("lines", []) for span in line.get("spans", [])]
+    field_spans = sorted(
+        (span for span in spans if abs(span["bbox"][0] - 209.52) < 1.0 and 160 <= span["bbox"][1] <= 706),
+        key=lambda span: span["bbox"][1],
+    )
+    field_keys = [
+        "rated_motor_power", "rated_motor_speed", "overall_gear_ratio", "output_speed", "output_torque", "service_factor",
+        "output_shaft_type", "output_shaft_dimensions", "input_shaft_dimensions", "direction_of_rotation", "mounting_position",
+        "lubricant_type", "lubricant_quantity", "motor_type", "number_of_poles", "motor_voltage", "frequency", "rated_current",
+        "duration_factor", "efficiency_class", "efficiency", "power_factor", "insulation_class", "protection_class", "cooling_class",
+        "suitable_for_vfd", "brake_type", "brake_rectifier_input_supply", "brake_coil_voltage", "brake_torque",
+        "finished_paint_colour", "weight",
+    ]
+    if len(field_spans) != len(field_keys):
+        raise ValueError("The RH output PDF layout does not match the expected value fields.")
+
+    redactions = []
+    positions = {}
+    for span, key in zip(field_spans, field_keys):
+        x0, y0, x1, y1 = span["bbox"]
+        redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), key))
+        positions[key] = (span["origin"], span["size"])
+    for span in spans:
+        x0, y0, x1, y1 = span["bbox"]
+        text = span["text"].strip()
+        if x0 < 40 and 90 <= y0 <= 104 and text:
+            redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), "catalog_designation"))
+            positions["catalog_designation"] = (span["origin"], span["size"])
+        elif x0 < 40 and 108 <= y0 <= 121 and text:
+            redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), "product_description"))
+            positions["product_description"] = (span["origin"], span["size"])
+        elif x0 < 40 and 740 <= y0 <= 792 and text:
+            redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), None))
+    for rect, _ in redactions:
+        page.add_redact_annot(rect, fill=(1, 1, 1), cross_out=False)
+    page.apply_redactions(images=0, graphics=0)
+
+    gearbox_image_rect = fitz.Rect(345.36, 155.36, 528.96, 288.20)
+    if not RH_IMAGE.is_file():
+        raise ValueError("The RH gearbox image is missing from data/Gearbox/RH_Image.png.")
+    page.draw_rect(gearbox_image_rect, color=None, fill=(1, 1, 1), overlay=True)
+    page.insert_image(gearbox_image_rect, filename=str(RH_IMAGE),
+                      keep_proportion=True, overlay=True)
+
+    # Replace the original combined MGM Varvel / I-Mak header with one MGM
+    # Varvel logo in the former I-Mak slot.
+    page.draw_rect(fitz.Rect(343.2, 20.5, 570.0, 58.0), color=None,
+                   fill=(1, 1, 1), overlay=True)
+    logo_path = ROOT / "assets" / "company-logo-transparent.png"
+    if logo_path.is_file():
+        page.insert_image(fitz.Rect(465.0, 22.04, 570.0, 57.32),
+                          filename=str(logo_path), keep_proportion=True, overlay=True)
+
+    font_file = Path("C:/Windows/Fonts/calibri.ttf")
+    font_name = "RHCalibri" if font_file.is_file() else "helv"
+    font = fitz.Font(fontfile=str(font_file)) if font_file.is_file() else fitz.Font("helv")
+    for key, (origin, original_size) in positions.items():
+        value = values.get(key)
+        if not value:
+            continue
+        size = min(float(original_size), 10.0)
+        if key in {"catalog_designation", "product_description"}:
+            max_width = page.rect.width - origin[0] - 25
+        else:
+            max_width = 135
+        width = font.text_length(str(value), fontsize=size)
+        if width > max_width:
+            size = max(7.0, size * max_width / width)
+        page.insert_text(origin, str(value), fontname=font_name,
+                         fontfile=str(font_file) if font_file.is_file() else None,
+                         fontsize=size, color=(0, 0, 0), overlay=True)
+    return doc.tobytes(garbage=4, deflate=True)
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): print("%s - %s"%(self.address_string(),fmt%args))
     def respond(self, code, body, content_type="application/json; charset=utf-8", headers=None):
@@ -429,6 +671,11 @@ class Handler(BaseHTTPRequestHandler):
         path=urlparse(self.path).path
         if path in ("/api/meta", "/api/diagnostics", "/api/options"):
             refresh_sources_if_changed()
+        if path == "/api/gearbox/rh":
+            try:
+                return self.respond(200, json.dumps(rh_gearbox_catalog()))
+            except Exception as exc:
+                return self.respond(500, json.dumps({"error": str(exc)}))
         if path=="/api/meta": return self.respond(200,json.dumps(available()))
         if path=="/api/diagnostics": return self.respond(200,json.dumps(diagnostic_report()))
         if path=="/api/options":
@@ -441,7 +688,9 @@ class Handler(BaseHTTPRequestHandler):
         ctype=mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         return self.respond(200,target.read_bytes(),ctype)
     def do_POST(self):
-        if urlparse(self.path).path!="/api/datasheet": return self.respond(404,"Not found","text/plain")
+        request_path = urlparse(self.path).path
+        if request_path not in ("/api/datasheet", "/api/datasheet/rh"):
+            return self.respond(404,"Not found","text/plain")
         try:
             refresh_sources_if_changed()
             data=json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))))
@@ -453,8 +702,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Select a brake configuration available in the source workbook.")
             if options.get("conflict"): raise ValueError("Conflicting workbook values found for this motor/power/class. Resolve the source data before generating a datasheet.")
             if options.get("recordCount")!=1 or not rec: raise ValueError("Selected combination is missing or ambiguous in the supplied Excel data.")
-            pdf=generate_pdf(rec)
-            filename=f"Motor_Datasheet_{rec['family']}_{rec['power']}kW_{rec['efficiency']}.pdf".replace(" ","")
+            if request_path == "/api/datasheet/rh" or data.get("series") == "rh":
+                # Generate the RH-specific supplied layout. The renderer also
+                # validates the selected values against RH_Series.xlsx.
+                pdf = generate_rh_pdf(rec, data)
+                safe_size = re.sub(r"[^A-Za-z0-9.-]", "", str(data.get("gearboxSize", "RH")))
+                filename = f"RH_Datasheet_{safe_size}_{rec['power']}kW.pdf".replace(" ", "")
+            else:
+                pdf=generate_pdf(rec)
+                filename=f"Motor_Datasheet_{rec['family']}_{rec['power']}kW_{rec['efficiency']}.pdf".replace(" ","")
             return self.respond(200,pdf,"application/pdf",{"Content-Disposition":f'attachment; filename="{filename}"'})
         except Exception as exc: return self.respond(400,json.dumps({"error":str(exc)}))
 
@@ -462,4 +718,7 @@ if __name__=="__main__":
     host="127.0.0.1"; port=int(sys.argv[1]) if len(sys.argv)>1 else 8765
     print(f"MGM Varvel selector available at http://{host}:{port}")
     if SOURCE_ERRORS: print("Source warnings:", *SOURCE_ERRORS, sep="\n- ")
-    ThreadingHTTPServer((host,port),Handler).serve_forever()
+    server=ThreadingHTTPServer((host,port),Handler)
+    if getattr(sys,"frozen",False):
+        threading.Timer(0.8,lambda:webbrowser.open(f"http://{host}:{port}",new=2)).start()
+    server.serve_forever()
