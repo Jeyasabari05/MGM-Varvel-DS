@@ -20,12 +20,12 @@ except ImportError as exc:
     raise SystemExit(f"Missing dependency: {exc.name}. Install packages from requirements.txt")
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ROOT / "data" / "source_files"
+SOURCES = ROOT / "data" / "source_files" / "Motor"
 PDF = ROOT / "templates" / "DS-025-2028.pdf"
 STATIC = ROOT / "static"
-RH_GEARBOX_SOURCE = ROOT / "data" / "Gearbox" / "RH_Series.xlsx"
-RH_PDF = ROOT / "data" / "Gearbox" / "RH_OP.pdf"
-RH_IMAGE = ROOT / "data" / "Gearbox" / "RH_Image_fitted.png"
+RH_GEARBOX_DIR = ROOT / "data" / "source_files" / "Gearbox" / "RH"
+RH_GEARBOX_SOURCE = RH_GEARBOX_DIR / "RH_Series.xlsx"
+RH_PDF = RH_GEARBOX_DIR / "RH_UpdatedOP.pdf"
 SOURCE_CLASS = {
     "1. BA - IE3 - AC.xlsx": (("BAX", "BAHX"), "IE3", "AC"),
     "2. BA - IE3 - DC.xlsx": ("BAX", "IE3", "DC"),
@@ -160,6 +160,8 @@ def read_rh_gearbox_catalog():
     try:
         torque_ws = wb["Input Torque"]
         ratio_ws = wb["Ratio Table"]
+        arranged_ws = wb["Arranged Data"]
+        power_ws = wb["Power Data"]
         speed_columns = {}
         for col in range(2, torque_ws.max_column + 1):
             header = clean(torque_ws.cell(1, col).value)
@@ -189,12 +191,38 @@ def read_rh_gearbox_catalog():
             ratios_by_size.setdefault(size, []).append({"ratio": ratio, "ratedOutputTorque": rated_torque})
         for entries in ratios_by_size.values():
             entries.sort(key=lambda item: item["ratio"])
+        arranged = {}
+        for row in arranged_ws.iter_rows(min_row=2, values_only=True):
+            power_value, speed_value, torque, size_value, ratio_value = row[:5]
+            if not all(isinstance(value, (int, float)) for value in (power_value, speed_value, ratio_value)):
+                continue
+            size = clean(size_value)
+            if not size:
+                continue
+            key = "|".join((clean(power_value), clean(speed_value), size, clean(ratio_value)))
+            arranged[key] = {
+                "nominalOutputTorque": row[5],
+                "outputTorque": row[6],
+                "serviceFactor": row[7],
+                "inputShaftDimension": clean(row[8]),
+                "outputShaftType": clean(row[9]),
+                "outputShaftDimension": clean(row[10]),
+                "weight": row[11],
+                "lubricantQuantities": {mount: row[index] for mount, index in (("M1", 12), ("M3", 13), ("M5", 14), ("M6", 15))},
+            }
+        input_shaft_dimensions = {
+            clean(power_ws.cell(row, 1).value): clean(power_ws.cell(row, 2).value)
+            for row in range(2, power_ws.max_row + 1)
+            if isinstance(power_ws.cell(row, 1).value, (int, float)) and clean(power_ws.cell(row, 2).value)
+        }
         return {
             "powers": sorted(powers, key=float),
             "speeds": list(speed_columns),
             "sizes": list(ratios_by_size),
             "inputTorques": torques,
+            "inputShaftDimensions": input_shaft_dimensions,
             "ratiosBySize": ratios_by_size,
+            "arrangedData": arranged,
         }
     finally:
         wb.close()
@@ -518,18 +546,24 @@ def rh_template_values(rec, selection):
     ratio_entry = next((entry for entry in catalog["ratiosBySize"].get(size, [])
                         if float(entry["ratio"]) == ratio), None)
     input_torque = catalog["inputTorques"].get(power, {}).get(speed)
-    if power not in catalog["powers"] or speed not in catalog["speeds"] or not ratio_entry or input_torque is None:
+    arranged_key = "|".join((power, speed, size, rh_number(ratio)))
+    arranged = catalog.get("arrangedData", {}).get(arranged_key)
+    if power not in catalog["powers"] or speed not in catalog["speeds"] or not ratio_entry or input_torque is None or not arranged:
         raise ValueError("The selected RH power, speed, size, and ratio do not match the RH source workbook.")
     if abs(float(rec.get("power", -1)) - float(power)) > 1e-9:
         raise ValueError("Motor rated power must match the selected RH gearbox power.")
 
-    output_torque = input_torque * ratio
+    input_shaft_type = clean(selection.get("inputShaftType"))
+    input_mounting_position = clean(selection.get("inputMountingPosition"))
+    if input_shaft_type not in {"IEC Adaptor", "Solid", "Custom"}:
+        raise ValueError("Select an input shaft type.")
+    if input_mounting_position not in {"M1", "M3", "M5", "M6"}:
+        raise ValueError("Select an input mounting position.")
+
+    output_torque = arranged.get("outputTorque")
     output_speed = float(speed) / ratio
-    service_factor = float(ratio_entry["ratedOutputTorque"]) / output_torque if output_torque else None
+    service_factor = arranged.get("serviceFactor")
     get = lambda key: rh_source_text(rec, key)
-    # The RH gearbox sheet's shaft-dimension field is not defined by motor
-    # frame or mounting, so keep it blank unless the gearbox source supplies it.
-    input_shaft = None
 
     voltage = get("Rated Voltage")
     if voltage:
@@ -544,22 +578,52 @@ def rh_template_values(rec, selection):
         if match:
             insulation = match.group(1)
     protection = get("Degree of protection")
-    cooling = get("Method of cooling")
     duty = get("Duty Type")
-    brake = rec.get("brakeType") or get("Brake type")
+    if duty and duty.upper() == "S1":
+        duty = "S1-100"
+    brake_supply = get("Brake coil supply") or get("Input supply voltage") or get("Brake coil voltage")
+    brake_frequency = get("Rated Frequency")
+    if brake_supply and brake_frequency:
+        brake_supply = re.sub(r"\s*V\s*$", "", brake_supply, flags=re.I).strip()
+        brake_frequency = re.sub(r"\s*Hz\s*$", "", brake_frequency, flags=re.I).strip()
+        brake_supply = f"{brake_supply}V / {brake_frequency}Hz"
     catalog_line = f"{size} | P1 {power} kW | n1 {speed} rpm | i={rh_number(ratio)}"
+
+    output_shaft_dimension = clean(arranged.get("outputShaftDimension"))
+    if output_shaft_dimension:
+        output_shaft_dimension = re.sub(r"^\s*[\u00D8\u00F8]\s*", "", output_shaft_dimension)
+        output_shaft_dimension = re.sub(r"\s*H7\s*$", "", output_shaft_dimension, flags=re.I)
+        output_shaft_dimension = f"\u00D8{output_shaft_dimension}H7"
+
+    if input_shaft_type == "IEC Adaptor":
+        source_dimension = clean(catalog.get("inputShaftDimensions", {}).get(power))
+        input_shaft_dimension = f"IEC {source_dimension}" if source_dimension else None
+    else:
+        input_shaft_dimension = None
+    lubricant_quantity = arranged.get("lubricantQuantities", {}).get(input_mounting_position)
 
     return {
         "catalog_designation": catalog_line,
-        "product_description": "Parallel Helical Hoist Gearbox (RH series)",
+        "product_description": "Parallel shaft gear unit (RH series)",
         "rated_motor_power": power,
         "rated_motor_speed": get("Rated Speed"),
         "overall_gear_ratio": rh_number(ratio),
         "output_speed": rh_number(output_speed),
         "output_torque": rh_number(output_torque),
         "service_factor": rh_number(service_factor),
-        "input_shaft_dimensions": input_shaft,
-        "motor_type": rec.get("family"),
+        "nominal_output_torque": rh_number(arranged.get("nominalOutputTorque")),
+        "gearbox_efficiency": None,
+        "output_shaft_type": arranged.get("outputShaftType"),
+        "output_shaft_dimensions": output_shaft_dimension,
+        "input_shaft_type": input_shaft_type,
+        "input_shaft_dimensions": input_shaft_dimension,
+        "output_shaft_overhung_load": None,
+        "direction_of_rotation": get("Direction of rotation") or "Bi-directional",
+        "mounting_position": input_mounting_position,
+        "flange_diameter": None,
+        "lubricant_type": get("Lubricant type") or "ISO VG 320",
+        "lubricant_quantity": rh_number(lubricant_quantity),
+        "motor_type": get("Motor Type") or rec.get("family"),
         "number_of_poles": get("No. of Poles"),
         "motor_voltage": voltage,
         "frequency": get("Rated Frequency"),
@@ -570,13 +634,9 @@ def rh_template_values(rec, selection):
         "power_factor": get("Power Factor 1"),
         "insulation_class": insulation,
         "protection_class": protection,
-        "cooling_class": cooling,
-        "direction_of_rotation": get("Direction of rotation"),
-        "brake_type": brake,
-        "brake_rectifier_input_supply": get("Input supply voltage"),
-        "brake_coil_voltage": get("Brake coil voltage"),
-        "brake_torque": get("Brake torque"),
+        "brake_coil_supply": brake_supply,
         "finished_paint_colour": get("Color / Paint Shade"),
+        "weight": rh_number(arranged.get("weight")),
     }
 
 def generate_rh_pdf(rec, selection):
@@ -590,16 +650,16 @@ def generate_rh_pdf(rec, selection):
     spans = [span for block in page.get_text("dict")["blocks"]
              for line in block.get("lines", []) for span in line.get("spans", [])]
     field_spans = sorted(
-        (span for span in spans if abs(span["bbox"][0] - 209.52) < 1.0 and 160 <= span["bbox"][1] <= 706),
+        (span for span in spans if abs(span["bbox"][0] - 221.4) < 1.0 and 155 <= span["bbox"][1] <= 706),
         key=lambda span: span["bbox"][1],
     )
     field_keys = [
         "rated_motor_power", "rated_motor_speed", "overall_gear_ratio", "output_speed", "output_torque", "service_factor",
-        "output_shaft_type", "output_shaft_dimensions", "input_shaft_dimensions", "direction_of_rotation", "mounting_position",
+        "nominal_output_torque", "gearbox_efficiency", "output_shaft_type", "output_shaft_dimensions", "input_shaft_type",
+        "input_shaft_dimensions", "output_shaft_overhung_load", "direction_of_rotation", "mounting_position", "flange_diameter",
         "lubricant_type", "lubricant_quantity", "motor_type", "number_of_poles", "motor_voltage", "frequency", "rated_current",
-        "duration_factor", "efficiency_class", "efficiency", "power_factor", "insulation_class", "protection_class", "cooling_class",
-        "suitable_for_vfd", "brake_type", "brake_rectifier_input_supply", "brake_coil_voltage", "brake_torque",
-        "finished_paint_colour", "weight",
+        "duration_factor", "efficiency_class", "efficiency", "power_factor", "insulation_class", "protection_class",
+        "brake_coil_supply", "finished_paint_colour", "weight",
     ]
     if len(field_spans) != len(field_keys):
         raise ValueError("The RH output PDF layout does not match the expected value fields.")
@@ -613,33 +673,17 @@ def generate_rh_pdf(rec, selection):
     for span in spans:
         x0, y0, x1, y1 = span["bbox"]
         text = span["text"].strip()
-        if x0 < 40 and 90 <= y0 <= 104 and text:
+        if x0 < 40 and 85 <= y0 <= 100 and text:
             redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), "catalog_designation"))
             positions["catalog_designation"] = (span["origin"], span["size"])
-        elif x0 < 40 and 108 <= y0 <= 121 and text:
+        elif x0 < 40 and 103 <= y0 <= 116 and text:
             redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), "product_description"))
             positions["product_description"] = (span["origin"], span["size"])
-        elif x0 < 40 and 740 <= y0 <= 792 and text:
+        elif x0 < 40 and 720 <= y0 <= 790 and text:
             redactions.append((fitz.Rect(x0 - 0.5, y0 - 0.6, x1 + 0.5, y1 + 0.7), None))
     for rect, _ in redactions:
         page.add_redact_annot(rect, fill=(1, 1, 1), cross_out=False)
     page.apply_redactions(images=0, graphics=0)
-
-    gearbox_image_rect = fitz.Rect(345.36, 155.36, 528.96, 288.20)
-    if not RH_IMAGE.is_file():
-        raise ValueError("The RH gearbox image is missing from data/Gearbox/RH_Image.png.")
-    page.draw_rect(gearbox_image_rect, color=None, fill=(1, 1, 1), overlay=True)
-    page.insert_image(gearbox_image_rect, filename=str(RH_IMAGE),
-                      keep_proportion=True, overlay=True)
-
-    # Replace the original combined MGM Varvel / I-Mak header with one MGM
-    # Varvel logo in the former I-Mak slot.
-    page.draw_rect(fitz.Rect(343.2, 20.5, 570.0, 58.0), color=None,
-                   fill=(1, 1, 1), overlay=True)
-    logo_path = ROOT / "assets" / "company-logo-transparent.png"
-    if logo_path.is_file():
-        page.insert_image(fitz.Rect(465.0, 22.04, 570.0, 57.32),
-                          filename=str(logo_path), keep_proportion=True, overlay=True)
 
     font_file = Path("C:/Windows/Fonts/calibri.ttf")
     font_name = "RHCalibri" if font_file.is_file() else "helv"
@@ -649,10 +693,17 @@ def generate_rh_pdf(rec, selection):
         if not value:
             continue
         size = min(float(original_size), 10.0)
-        if key in {"catalog_designation", "product_description"}:
+        if key == "output_shaft_type":
+            # This row has no unit field, so use its otherwise empty unit column
+            # to keep long source descriptions at the same 10 pt as other values.
+            origin = (166.0, origin[1])
+            max_width = 130
+        elif key == "output_shaft_dimensions":
+            max_width = 98
+        elif key in {"catalog_designation", "product_description"}:
             max_width = page.rect.width - origin[0] - 25
         else:
-            max_width = 135
+            max_width = 98
         width = font.text_length(str(value), fontsize=size)
         if width > max_width:
             size = max(7.0, size * max_width / width)
@@ -673,7 +724,8 @@ class Handler(BaseHTTPRequestHandler):
             refresh_sources_if_changed()
         if path == "/api/gearbox/rh":
             try:
-                return self.respond(200, json.dumps(rh_gearbox_catalog()))
+                public_catalog = {key: value for key, value in rh_gearbox_catalog().items() if key != "arrangedData"}
+                return self.respond(200, json.dumps(public_catalog))
             except Exception as exc:
                 return self.respond(500, json.dumps({"error": str(exc)}))
         if path=="/api/meta": return self.respond(200,json.dumps(available()))

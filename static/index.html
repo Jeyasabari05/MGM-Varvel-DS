@@ -52,13 +52,16 @@
           </div>
         </article>
         <article class="panel gearbox-panel">
-          <div class="panel-heading"><button class="rf-section-toggle step-toggle" type="button" data-panel="gearbox-panel" aria-label="Collapse Gearbox configuration" aria-expanded="true" title="Collapse Gearbox configuration"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button><div class="step">03</div><div><h2>Gearbox Configuration</h2><p></p></div></div>
+          <div class="panel-heading"><button class="rf-section-toggle step-toggle" type="button" data-panel="gearbox-panel" aria-label="Collapse Gearbox configuration" aria-expanded="true" title="Collapse Gearbox configuration"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button><div class="step">03</div><div><h2>Gearbox Configuration</h2><p></p></div><span class="required-note">* Required</span></div>
           <div class="field-grid gearbox-fields">
-            <label class="field"><span>Power P1 (kW)</span><select id="gear-power"></select></label>
-            <label class="field"><span>Speed n1 (rpm)</span><select id="gear-speed"><option>2800</option><option>1400</option><option>900</option><option>700</option></select></label>
+            <label class="field"><span>Power P1 (kW) <em>*</em></span><select id="gear-power" required><option value="">Select power</option></select></label>
+            <label class="field"><span>Speed n1 (rpm) <em>*</em></span><select id="gear-speed" required><option>2800</option><option>1400</option><option>900</option><option>700</option></select></label>
             <label class="field"><span>Input torque M1 (Nm)</span><input id="gear-input-torque" readonly></label>
-            <label class="field"><span>Size</span><select id="gear-size"><option>RH 073</option><option>RH 083</option><option>RH 093</option><option>RH 103</option><option>RH 123</option></select></label>
-            <label class="field"><span>Ratio (i)</span><select id="gear-ratio"><option value="">Select ratio</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>10</option><option>12.5</option><option>15</option><option>20</option><option>25</option><option>30</option><option>40</option><option>50</option><option>60</option><option>80</option><option>100</option></select></label>
+            <label class="field"><span>Size <em>*</em></span><select id="gear-size" required><option>RH 073</option><option>RH 083</option><option>RH 093</option><option>RH 103</option><option>RH 123</option></select></label>
+            <label class="field"><span>Ratio (i) <em>*</em></span><select id="gear-ratio" required><option value="">Select ratio</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>10</option><option>12.5</option><option>15</option><option>20</option><option>25</option><option>30</option><option>40</option><option>50</option><option>60</option><option>80</option><option>100</option></select></label>
+            <label class="field rh-input-field"><span>Input shaft type <em>*</em></span><select id="input-shaft-type" required><option value="">Select input shaft type</option><option>IEC Adaptor</option><option>Solid</option><option>Custom</option></select></label>
+            <label class="field rh-input-field rh-shaft-dimension-field"><span>Input shaft dimensions</span><input id="input-shaft-dimensions" readonly aria-readonly="true"></label>
+            <label class="field rh-input-field"><span>Input mounting position <em>*</em></span><select id="input-mounting-position" required><option value="">Select mounting position</option><option>M1</option><option>M3</option><option>M5</option><option>M6</option></select></label>
           </div>
         </article>
         <article class="panel gearbox-spec-panel">

@@ -170,3 +170,7 @@
 .gearbox-spec-grid{grid-template-columns:repeat(3,minmax(120px,1fr));gap:0 16px}
 @media(max-width:760px){.gearbox-panel,.gearbox-spec-panel{padding:16px}.gearbox-panel .field>span{font-size:13px}}
 @media(max-width:440px){.gearbox-panel .field>span{font-size:12px}}
+
+.rh-input-field{display:none}.app-shell.rh-view .rh-input-field{display:flex}
+
+.app-shell.rh-view .rh-shaft-dimension-field{display:none}.app-shell.rh-view .rh-shaft-dimension-field.is-visible{display:flex}
