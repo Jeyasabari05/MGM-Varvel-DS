@@ -26,6 +26,8 @@ STATIC = ROOT / "static"
 RH_GEARBOX_DIR = ROOT / "data" / "source_files" / "Gearbox" / "RH"
 RH_GEARBOX_SOURCE = RH_GEARBOX_DIR / "RH_Series.xlsx"
 RH_PDF = RH_GEARBOX_DIR / "RH_UpdatedOP.pdf"
+RH_MOUNTING_IMAGE = RH_GEARBOX_DIR / "drawing.jpeg"
+RH_OIL_PLUG_IMAGE = RH_GEARBOX_DIR / "drawing_no_gridlines_clean.png"
 SOURCE_CLASS = {
     "1. BA - IE3 - AC.xlsx": (("BAX", "BAHX"), "IE3", "AC"),
     "2. BA - IE3 - DC.xlsx": ("BAX", "IE3", "DC"),
@@ -555,6 +557,9 @@ def rh_template_values(rec, selection):
 
     input_shaft_type = clean(selection.get("inputShaftType"))
     input_mounting_position = clean(selection.get("inputMountingPosition"))
+    gearbox_efficiency = clean(selection.get("gearboxEfficiency"))
+    if gearbox_efficiency not in {"96", "94"}:
+        raise ValueError("Select a gearbox efficiency.")
     if input_shaft_type not in {"IEC Adaptor", "Solid", "Custom"}:
         raise ValueError("Select an input shaft type.")
     if input_mounting_position not in {"M1", "M3", "M5", "M6"}:
@@ -587,7 +592,32 @@ def rh_template_values(rec, selection):
         brake_supply = re.sub(r"\s*V\s*$", "", brake_supply, flags=re.I).strip()
         brake_frequency = re.sub(r"\s*Hz\s*$", "", brake_frequency, flags=re.I).strip()
         brake_supply = f"{brake_supply}V / {brake_frequency}Hz"
-    catalog_line = f"{size} | P1 {power} kW | n1 {speed} rpm | i={rh_number(ratio)}"
+    source_shaft_dimension = clean(catalog.get("inputShaftDimensions", {}).get(power))
+    shaft_designation = (f"IEC {source_shaft_dimension}"
+                         if input_shaft_type == "IEC Adaptor" and source_shaft_dimension
+                         else input_shaft_type if input_shaft_type != "IEC Adaptor" else "")
+    raw_catalog_voltage = get("Rated Voltage") or ""
+    voltage_parts = re.split(r"\s*/\s*", raw_catalog_voltage)
+    if len(voltage_parts) == 2:
+        voltage_parts = [re.sub(r"[^0-9.]", "", part) for part in voltage_parts]
+        catalog_voltage = f"{voltage_parts[0]}.{voltage_parts[1]}" if all(voltage_parts) else raw_catalog_voltage
+    else:
+        catalog_voltage = raw_catalog_voltage
+    motor_type_code = re.sub(r"\s*-\s*", "-", get("Motor Type") or rec.get("family") or "")
+    motor_frame = clean(rec.get("frame")) or get("Frame size") or ""
+    motor_poles = get("No. of Poles") or ""
+    motor_frequency = get("Rated Frequency") or ""
+    motor_mounting = re.sub(r"^IM\s*", "", get("Mounting") or "", flags=re.I).strip()
+    protection_code = re.sub(r"\s+", "", protection or "")
+    duty_code = re.sub(r"[-\s]*100%?\s*$", "", duty or "", flags=re.I)
+    designation_parts = [
+        size, shaft_designation, f"n1={speed}rpm", f"i={rh_number(ratio)}:1",
+        input_mounting_position, "+", motor_type_code, motor_frame, motor_poles,
+        catalog_voltage, motor_frequency, motor_mounting + "," if motor_mounting else "",
+        f"P-{power}kW,", f"{rec.get('efficiency') or get('Efficiency Class')}," if (rec.get("efficiency") or get("Efficiency Class")) else "",
+        f"CL{insulation}," if insulation else "", f"{protection_code}," if protection_code else "", duty_code,
+    ]
+    catalog_line = " ".join(part for part in designation_parts if part)
 
     output_shaft_dimension = clean(arranged.get("outputShaftDimension"))
     if output_shaft_dimension:
@@ -604,7 +634,7 @@ def rh_template_values(rec, selection):
 
     return {
         "catalog_designation": catalog_line,
-        "product_description": "Parallel shaft gear unit (RH series)",
+        "product_description": "Parallel Helical Hoist (RH Series)",
         "rated_motor_power": power,
         "rated_motor_speed": get("Rated Speed"),
         "overall_gear_ratio": rh_number(ratio),
@@ -612,8 +642,8 @@ def rh_template_values(rec, selection):
         "output_torque": rh_number(output_torque),
         "service_factor": rh_number(service_factor),
         "nominal_output_torque": rh_number(arranged.get("nominalOutputTorque")),
-        "gearbox_efficiency": None,
-        "output_shaft_type": arranged.get("outputShaftType"),
+        "gearbox_efficiency": gearbox_efficiency,
+        "output_shaft_type": "Hollow shaft with keyway",
         "output_shaft_dimensions": output_shaft_dimension,
         "input_shaft_type": input_shaft_type,
         "input_shaft_dimensions": input_shaft_dimension,
@@ -639,6 +669,90 @@ def rh_template_values(rec, selection):
         "weight": rh_number(arranged.get("weight")),
     }
 
+def replace_rh_position_images(page):
+    """Swap the RH mounting and oil plug illustrations without changing their headings."""
+    if not RH_MOUNTING_IMAGE.is_file() or not RH_OIL_PLUG_IMAGE.is_file():
+        raise ValueError("The RH mounting or oil plug position image is missing.")
+
+    mounting_headings = page.search_for("Mounting Positions")
+    oil_headings = page.search_for("Oil Plug Positions")
+    if not mounting_headings or not oil_headings:
+        raise ValueError("The RH output PDF is missing the mounting or oil plug section heading.")
+
+    panel_center = page.rect.width * 0.725
+    mounting_heading = min(mounting_headings, key=lambda rect: abs((rect.x0 + rect.x1) / 2 - panel_center))
+    oil_heading = min(oil_headings, key=lambda rect: abs((rect.x0 + rect.x1) / 2 - panel_center))
+    mounting_top = max(rect.y1 for rect in mounting_headings) + 4
+    mounting_bottom = oil_heading.y0 - 4
+
+    following_headings = [
+        rect for title in ("Special Designs", "Special Features")
+        for rect in page.search_for(title) if rect.y0 > oil_heading.y1
+    ]
+    oil_bottom = min((rect.y0 for rect in following_headings), default=page.rect.height - 36) - 4
+    oil_top = oil_heading.y1 + 4
+
+    # These illustrations occupy the right-hand panel; keep the panel borders and
+    # headings clear, and fit the complete source image inside the available area.
+    left = page.rect.width * 0.505 + 3
+    right = page.rect.width - 38
+    if right <= left or mounting_bottom <= mounting_top or oil_bottom <= oil_top:
+        raise ValueError("The RH output PDF position illustration areas could not be located.")
+
+    for top, bottom, image_path, image_left, image_right in (
+        (mounting_top, mounting_bottom, RH_MOUNTING_IMAGE, left, right),
+        (oil_top, oil_bottom, RH_OIL_PLUG_IMAGE, left - 4, right + 4),
+    ):
+        area = fitz.Rect(image_left, top, image_right, bottom)
+        page.draw_rect(area, color=(1, 1, 1), fill=(1, 1, 1), width=1, overlay=True)
+        page.insert_image(area, filename=str(image_path), keep_proportion=True, overlay=True)
+
+    horizontal_rules = [
+        drawing["rect"] for drawing in page.get_drawings()
+        if drawing.get("fill") == (0.0, 0.0, 0.0)
+        and drawing["rect"].x0 > page.rect.width * 0.48
+        and drawing["rect"].width > page.rect.width * 0.4
+        and drawing["rect"].height <= 1.2
+    ]
+    for heading in (mounting_heading, oil_heading):
+        top_rule = max(
+            (rule for rule in horizontal_rules
+             if heading.y0 - 4 <= rule.y0 and rule.y1 <= heading.y0 + 0.25),
+            key=lambda rule: rule.y1,
+            default=None,
+        )
+        bottom_rule = min(
+            (rule for rule in horizontal_rules
+             if heading.y1 + 2 <= rule.y0 <= heading.y1 + 7),
+            key=lambda rule: abs((rule.y0 + rule.y1) / 2 - (heading.y1 + 4.3)),
+            default=None,
+        )
+        if top_rule is None or bottom_rule is None:
+            raise ValueError("The RH output PDF heading rules could not be located.")
+        rule_left = min(top_rule.x0, bottom_rule.x0)
+        rule_right = max(top_rule.x1, bottom_rule.x1)
+        # Clear thin or duplicate template rules before drawing one bold rule on
+        # each side of the heading. Keep the white cleanup outside the title.
+        page.draw_rect(
+            fitz.Rect(rule_left, top_rule.y0 - 0.2, rule_right, top_rule.y1 + 0.2),
+            color=(1, 1, 1), fill=(1, 1, 1), overlay=True,
+        )
+        page.draw_rect(
+            fitz.Rect(rule_left, heading.y1 + 0.6, rule_right, bottom_rule.y1 + 0.6),
+            color=(1, 1, 1), fill=(1, 1, 1), overlay=True,
+        )
+        page.draw_line(
+            fitz.Point(rule_left, (top_rule.y0 + top_rule.y1) / 2),
+            fitz.Point(rule_right, (top_rule.y0 + top_rule.y1) / 2),
+            color=(0, 0, 0), width=1.5, overlay=True,
+        )
+        page.draw_line(
+            fitz.Point(rule_left, (bottom_rule.y0 + bottom_rule.y1) / 2),
+            fitz.Point(rule_right, (bottom_rule.y0 + bottom_rule.y1) / 2),
+            color=(0, 0, 0), width=1.5, overlay=True,
+        )
+
+
 def generate_rh_pdf(rec, selection):
     if not RH_PDF.is_file():
         raise ValueError("The RH output PDF template is missing.")
@@ -647,6 +761,7 @@ def generate_rh_pdf(rec, selection):
     values = rh_template_values(rec, selection)
     doc = fitz.open(RH_PDF)
     page = doc[0]
+    replace_rh_position_images(page)
     spans = [span for block in page.get_text("dict")["blocks"]
              for line in block.get("lines", []) for span in line.get("spans", [])]
     field_spans = sorted(
@@ -694,10 +809,7 @@ def generate_rh_pdf(rec, selection):
             continue
         size = min(float(original_size), 10.0)
         if key == "output_shaft_type":
-            # This row has no unit field, so use its otherwise empty unit column
-            # to keep long source descriptions at the same 10 pt as other values.
-            origin = (166.0, origin[1])
-            max_width = 130
+            max_width = 105
         elif key == "output_shaft_dimensions":
             max_width = 98
         elif key in {"catalog_designation", "product_description"}:
